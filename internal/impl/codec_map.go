@@ -5,12 +5,14 @@
 package impl
 
 import (
+	"cmp"
 	"reflect"
-	"sort"
+	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/internal/errors"
 	"google.golang.org/protobuf/internal/genid"
-	pref "google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type mapInfo struct {
@@ -19,12 +21,12 @@ type mapInfo struct {
 	valWiretag uint64
 	keyFuncs   valueCoderFuncs
 	valFuncs   valueCoderFuncs
-	keyZero    pref.Value
-	keyKind    pref.Kind
+	keyZero    protoreflect.Value
+	keyKind    protoreflect.Kind
 	conv       *mapConverter
 }
 
-func encoderFuncsForMap(fd pref.FieldDescriptor, ft reflect.Type) (valueMessage *MessageInfo, funcs pointerCoderFuncs) {
+func encoderFuncsForMap(fd protoreflect.FieldDescriptor, ft reflect.Type) (valueMessage *MessageInfo, funcs pointerCoderFuncs) {
 	// TODO: Consider generating specialized map coders.
 	keyField := fd.MapKey()
 	valField := fd.MapValue()
@@ -44,7 +46,7 @@ func encoderFuncsForMap(fd pref.FieldDescriptor, ft reflect.Type) (valueMessage 
 		keyKind:    keyField.Kind(),
 		conv:       conv,
 	}
-	if valField.Kind() == pref.MessageKind {
+	if valField.Kind() == protoreflect.MessageKind {
 		valueMessage = getMessageInfo(ft.Elem())
 	}
 
@@ -68,12 +70,18 @@ func encoderFuncsForMap(fd pref.FieldDescriptor, ft reflect.Type) (valueMessage 
 		},
 	}
 	switch valField.Kind() {
-	case pref.MessageKind:
-		funcs.merge = mergeMapOfMessage
-	case pref.BytesKind:
-		funcs.merge = mergeMapOfBytes
+	case protoreflect.MessageKind:
+		funcs.merge = func(dst, src pointer, f *coderFieldInfo, opts mergeOptions) {
+			mergeMapOfMessage(dst, src, mapi, f, opts)
+		}
+	case protoreflect.BytesKind:
+		funcs.merge = func(dst, src pointer, f *coderFieldInfo, opts mergeOptions) {
+			mergeMapOfBytes(dst, src, mapi, f, opts)
+		}
 	default:
-		funcs.merge = mergeMap
+		funcs.merge = func(dst, src pointer, f *coderFieldInfo, opts mergeOptions) {
+			mergeMap(dst, src, mapi, f, opts)
+		}
 	}
 	if valFuncs.isInit != nil {
 		funcs.isInit = func(p pointer, f *coderFieldInfo) error {
@@ -93,13 +101,15 @@ func sizeMap(mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo, opts marshalO
 		return 0
 	}
 	n := 0
-	iter := mapRange(mapv)
+	kv := mapi.conv.kvPool.get()
+	defer mapi.conv.kvPool.put(kv)
+	iter := mapv.MapRange()
 	for iter.Next() {
-		key := mapi.conv.keyConv.PBValueOf(iter.Key()).MapKey()
-		keySize := mapi.keyFuncs.size(key.Value(), mapKeyTagSize, opts)
+		key := mapi.conv.keyConv.PBValueOf(kv.key(iter))
+		keySize := mapi.keyFuncs.size(key, mapKeyTagSize, opts)
 		var valSize int
-		value := mapi.conv.valConv.PBValueOf(iter.Value())
 		if f.mi == nil {
+			value := mapi.conv.valConv.PBValueOf(kv.value(iter))
 			valSize = mapi.valFuncs.size(value, mapValTagSize, opts)
 		} else {
 			p := pointerOfValue(iter.Value())
@@ -112,6 +122,9 @@ func sizeMap(mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo, opts marshalO
 }
 
 func consumeMap(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi *mapInfo, f *coderFieldInfo, opts unmarshalOptions) (out unmarshalOutput, err error) {
+	if opts.depth--; opts.depth < 0 {
+		return out, errRecursionDepth
+	}
 	if wtyp != protowire.BytesType {
 		return out, errUnknown
 	}
@@ -135,7 +148,7 @@ func consumeMap(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi *mapInfo
 		err := errUnknown
 		switch num {
 		case genid.MapEntry_Key_field_number:
-			var v pref.Value
+			var v protoreflect.Value
 			var o unmarshalOutput
 			v, o, err = mapi.keyFuncs.unmarshal(b, key, num, wtyp, opts)
 			if err != nil {
@@ -144,7 +157,7 @@ func consumeMap(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi *mapInfo
 			key = v
 			n = o.n
 		case genid.MapEntry_Value_field_number:
-			var v pref.Value
+			var v protoreflect.Value
 			var o unmarshalOutput
 			v, o, err = mapi.valFuncs.unmarshal(b, val, num, wtyp, opts)
 			if err != nil {
@@ -169,6 +182,9 @@ func consumeMap(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi *mapInfo
 }
 
 func consumeMapOfMessage(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi *mapInfo, f *coderFieldInfo, opts unmarshalOptions) (out unmarshalOutput, err error) {
+	if opts.depth--; opts.depth < 0 {
+		return out, errRecursionDepth
+	}
 	if wtyp != protowire.BytesType {
 		return out, errUnknown
 	}
@@ -192,7 +208,7 @@ func consumeMapOfMessage(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi
 		err := errUnknown
 		switch num {
 		case 1:
-			var v pref.Value
+			var v protoreflect.Value
 			var o unmarshalOutput
 			v, o, err = mapi.keyFuncs.unmarshal(b, key, num, wtyp, opts)
 			if err != nil {
@@ -234,32 +250,42 @@ func consumeMapOfMessage(b []byte, mapv reflect.Value, wtyp protowire.Type, mapi
 
 func appendMapItem(b []byte, keyrv, valrv reflect.Value, mapi *mapInfo, f *coderFieldInfo, opts marshalOptions) ([]byte, error) {
 	if f.mi == nil {
-		key := mapi.conv.keyConv.PBValueOf(keyrv).MapKey()
+		key := mapi.conv.keyConv.PBValueOf(keyrv)
 		val := mapi.conv.valConv.PBValueOf(valrv)
 		size := 0
-		size += mapi.keyFuncs.size(key.Value(), mapKeyTagSize, opts)
+		size += mapi.keyFuncs.size(key, mapKeyTagSize, opts)
 		size += mapi.valFuncs.size(val, mapValTagSize, opts)
 		b = protowire.AppendVarint(b, uint64(size))
-		b, err := mapi.keyFuncs.marshal(b, key.Value(), mapi.keyWiretag, opts)
+		before := len(b)
+		b, err := mapi.keyFuncs.marshal(b, key, mapi.keyWiretag, opts)
 		if err != nil {
 			return nil, err
 		}
-		return mapi.valFuncs.marshal(b, val, mapi.valWiretag, opts)
+		b, err = mapi.valFuncs.marshal(b, val, mapi.valWiretag, opts)
+		if measuredSize := len(b) - before; size != measuredSize && err == nil {
+			return nil, errors.MismatchedSizeCalculation(size, measuredSize)
+		}
+		return b, err
 	} else {
-		key := mapi.conv.keyConv.PBValueOf(keyrv).MapKey()
+		key := mapi.conv.keyConv.PBValueOf(keyrv)
 		val := pointerOfValue(valrv)
 		valSize := f.mi.sizePointer(val, opts)
 		size := 0
-		size += mapi.keyFuncs.size(key.Value(), mapKeyTagSize, opts)
+		size += mapi.keyFuncs.size(key, mapKeyTagSize, opts)
 		size += mapValTagSize + protowire.SizeBytes(valSize)
 		b = protowire.AppendVarint(b, uint64(size))
-		b, err := mapi.keyFuncs.marshal(b, key.Value(), mapi.keyWiretag, opts)
+		b, err := mapi.keyFuncs.marshal(b, key, mapi.keyWiretag, opts)
 		if err != nil {
 			return nil, err
 		}
 		b = protowire.AppendVarint(b, mapi.valWiretag)
 		b = protowire.AppendVarint(b, uint64(valSize))
-		return f.mi.marshalAppendPointer(b, val, opts)
+		before := len(b)
+		b, err = f.mi.marshalAppendPointer(b, val, opts)
+		if measuredSize := len(b) - before; valSize != measuredSize && err == nil {
+			return nil, errors.MismatchedSizeCalculation(valSize, measuredSize)
+		}
+		return b, err
 	}
 }
 
@@ -270,11 +296,13 @@ func appendMap(b []byte, mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo, o
 	if opts.Deterministic() {
 		return appendMapDeterministic(b, mapv, mapi, f, opts)
 	}
-	iter := mapRange(mapv)
+	kv := mapi.conv.kvPool.get()
+	defer mapi.conv.kvPool.put(kv)
+	iter := mapv.MapRange()
 	for iter.Next() {
 		var err error
 		b = protowire.AppendVarint(b, f.wiretag)
-		b, err = appendMapItem(b, iter.Key(), iter.Value(), mapi, f, opts)
+		b, err = appendMapItem(b, kv.key(iter), kv.value(iter), mapi, f, opts)
 		if err != nil {
 			return b, err
 		}
@@ -284,22 +312,36 @@ func appendMap(b []byte, mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo, o
 
 func appendMapDeterministic(b []byte, mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo, opts marshalOptions) ([]byte, error) {
 	keys := mapv.MapKeys()
-	sort.Slice(keys, func(i, j int) bool {
-		switch keys[i].Kind() {
-		case reflect.Bool:
-			return !keys[i].Bool() && keys[j].Bool()
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			return keys[i].Int() < keys[j].Int()
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-			return keys[i].Uint() < keys[j].Uint()
-		case reflect.Float32, reflect.Float64:
-			return keys[i].Float() < keys[j].Float()
-		case reflect.String:
-			return keys[i].String() < keys[j].String()
-		default:
-			panic("invalid kind: " + keys[i].Kind().String())
-		}
-	})
+	switch kind := mapv.Type().Key().Kind(); kind {
+	case reflect.Bool:
+		slices.SortFunc(keys, func(x, y reflect.Value) int {
+			if x.Bool() == y.Bool() {
+				return 0
+			}
+			if x.Bool() {
+				return 1
+			}
+			return -1
+		})
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		slices.SortFunc(keys, func(x, y reflect.Value) int {
+			return cmp.Compare(x.Int(), y.Int())
+		})
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		slices.SortFunc(keys, func(x, y reflect.Value) int {
+			return cmp.Compare(x.Uint(), y.Uint())
+		})
+	case reflect.Float32, reflect.Float64:
+		slices.SortFunc(keys, func(x, y reflect.Value) int {
+			return cmp.Compare(x.Float(), y.Float())
+		})
+	case reflect.String:
+		slices.SortFunc(keys, func(x, y reflect.Value) int {
+			return cmp.Compare(x.String(), y.String())
+		})
+	default:
+		panic("invalid kind: " + kind.String())
+	}
 	for _, key := range keys {
 		var err error
 		b = protowire.AppendVarint(b, f.wiretag)
@@ -312,12 +354,14 @@ func appendMapDeterministic(b []byte, mapv reflect.Value, mapi *mapInfo, f *code
 }
 
 func isInitMap(mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo) error {
+	// MapRange Value() is used directly since map values here are message pointers
+	// and do not allocate, or only need a single value check.
 	if mi := f.mi; mi != nil {
 		mi.init()
 		if !mi.needsInitCheck {
 			return nil
 		}
-		iter := mapRange(mapv)
+		iter := mapv.MapRange()
 		for iter.Next() {
 			val := pointerOfValue(iter.Value())
 			if err := mi.checkInitializedPointer(val); err != nil {
@@ -325,7 +369,7 @@ func isInitMap(mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo) error {
 			}
 		}
 	} else {
-		iter := mapRange(mapv)
+		iter := mapv.MapRange()
 		for iter.Next() {
 			val := mapi.conv.valConv.PBValueOf(iter.Value())
 			if err := mapi.valFuncs.isInit(val); err != nil {
@@ -336,53 +380,60 @@ func isInitMap(mapv reflect.Value, mapi *mapInfo, f *coderFieldInfo) error {
 	return nil
 }
 
-func mergeMap(dst, src pointer, f *coderFieldInfo, opts mergeOptions) {
-	dstm := dst.AsValueOf(f.ft).Elem()
+func mergeMap(dst, src pointer, mapi *mapInfo, f *coderFieldInfo, opts mergeOptions) {
 	srcm := src.AsValueOf(f.ft).Elem()
 	if srcm.Len() == 0 {
 		return
 	}
+	dstm := dst.AsValueOf(f.ft).Elem()
 	if dstm.IsNil() {
-		dstm.Set(reflect.MakeMap(f.ft))
+		dstm.Set(reflect.MakeMapWithSize(f.ft, srcm.Len()))
 	}
-	iter := mapRange(srcm)
+	kv := mapi.conv.kvPool.get()
+	defer mapi.conv.kvPool.put(kv)
+	iter := srcm.MapRange()
 	for iter.Next() {
-		dstm.SetMapIndex(iter.Key(), iter.Value())
+		dstm.SetMapIndex(kv.key(iter), kv.value(iter))
 	}
 }
 
-func mergeMapOfBytes(dst, src pointer, f *coderFieldInfo, opts mergeOptions) {
-	dstm := dst.AsValueOf(f.ft).Elem()
+func mergeMapOfBytes(dst, src pointer, mapi *mapInfo, f *coderFieldInfo, opts mergeOptions) {
 	srcm := src.AsValueOf(f.ft).Elem()
 	if srcm.Len() == 0 {
 		return
 	}
+	dstm := dst.AsValueOf(f.ft).Elem()
 	if dstm.IsNil() {
-		dstm.Set(reflect.MakeMap(f.ft))
+		dstm.Set(reflect.MakeMapWithSize(f.ft, srcm.Len()))
 	}
-	iter := mapRange(srcm)
+	kv := mapi.conv.kvPool.get()
+	defer mapi.conv.kvPool.put(kv)
+	iter := srcm.MapRange()
 	for iter.Next() {
-		dstm.SetMapIndex(iter.Key(), reflect.ValueOf(append(emptyBuf[:], iter.Value().Bytes()...)))
+		dstm.SetMapIndex(kv.key(iter), reflect.ValueOf(append(emptyBuf[:], kv.value(iter).Bytes()...)))
 	}
 }
 
-func mergeMapOfMessage(dst, src pointer, f *coderFieldInfo, opts mergeOptions) {
-	dstm := dst.AsValueOf(f.ft).Elem()
+func mergeMapOfMessage(dst, src pointer, mapi *mapInfo, f *coderFieldInfo, opts mergeOptions) {
 	srcm := src.AsValueOf(f.ft).Elem()
 	if srcm.Len() == 0 {
 		return
 	}
+	dstm := dst.AsValueOf(f.ft).Elem()
 	if dstm.IsNil() {
-		dstm.Set(reflect.MakeMap(f.ft))
+		dstm.Set(reflect.MakeMapWithSize(f.ft, srcm.Len()))
 	}
-	iter := mapRange(srcm)
+	kv := mapi.conv.kvPool.get()
+	defer mapi.conv.kvPool.put(kv)
+	iter := srcm.MapRange()
 	for iter.Next() {
+		v := iter.Value()
 		val := reflect.New(f.ft.Elem().Elem())
 		if f.mi != nil {
-			f.mi.mergePointer(pointerOfValue(val), pointerOfValue(iter.Value()), opts)
+			f.mi.mergePointer(pointerOfValue(val), pointerOfValue(v), opts)
 		} else {
-			opts.Merge(asMessage(val), asMessage(iter.Value()))
+			opts.Merge(asMessage(val), asMessage(v))
 		}
-		dstm.SetMapIndex(iter.Key(), val)
+		dstm.SetMapIndex(kv.key(iter), val)
 	}
 }

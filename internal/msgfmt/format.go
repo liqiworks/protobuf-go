@@ -25,17 +25,21 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
+// defaultRecursionLimit is the maximum total nesting depth from the root
+// message at which google.protobuf.Any payloads are expanded.
+const defaultRecursionLimit = 100
+
 // Format returns a formatted string for the message.
 func Format(m proto.Message) string {
-	return string(appendMessage(nil, m.ProtoReflect()))
+	return string(appendMessage(nil, m.ProtoReflect(), defaultRecursionLimit))
 }
 
 // FormatValue returns a formatted string for an arbitrary value.
 func FormatValue(v protoreflect.Value, fd protoreflect.FieldDescriptor) string {
-	return string(appendValue(nil, v, fd))
+	return string(appendValue(nil, v, fd, defaultRecursionLimit))
 }
 
-func appendValue(b []byte, v protoreflect.Value, fd protoreflect.FieldDescriptor) []byte {
+func appendValue(b []byte, v protoreflect.Value, fd protoreflect.FieldDescriptor, budget int) []byte {
 	switch v := v.Interface().(type) {
 	case nil:
 		return append(b, "<invalid>"...)
@@ -48,11 +52,11 @@ func appendValue(b []byte, v protoreflect.Value, fd protoreflect.FieldDescriptor
 	case protoreflect.EnumNumber:
 		return appendEnum(b, v, fd)
 	case protoreflect.Message:
-		return appendMessage(b, v)
+		return appendMessage(b, v, budget)
 	case protoreflect.List:
-		return appendList(b, v, fd)
+		return appendList(b, v, fd, budget)
 	case protoreflect.Map:
-		return appendMap(b, v, fd)
+		return appendMap(b, v, fd, budget)
 	default:
 		panic(fmt.Sprintf("invalid type: %T", v))
 	}
@@ -67,16 +71,19 @@ func appendEnum(b []byte, v protoreflect.EnumNumber, fd protoreflect.FieldDescri
 	return strconv.AppendInt(b, int64(v), 10)
 }
 
-func appendMessage(b []byte, m protoreflect.Message) []byte {
-	if b2 := appendKnownMessage(b, m); b2 != nil {
+func appendMessage(b []byte, m protoreflect.Message, budget int) []byte {
+	if b2 := appendKnownMessage(b, m, budget); b2 != nil {
 		return b2
 	}
 
+	if budget > 0 {
+		budget--
+	}
 	b = append(b, '{')
 	order.RangeFields(m, order.IndexNameFieldOrder, func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		b = append(b, fd.TextName()...)
 		b = append(b, ':')
-		b = appendValue(b, v, fd)
+		b = appendValue(b, v, fd, budget)
 		b = append(b, delim()...)
 		return true
 	})
@@ -86,9 +93,9 @@ func appendMessage(b []byte, m protoreflect.Message) []byte {
 	return b
 }
 
-var protocmpMessageType = reflect.TypeOf(map[string]interface{}(nil))
+var protocmpMessageType = reflect.TypeOf(map[string]any(nil))
 
-func appendKnownMessage(b []byte, m protoreflect.Message) []byte {
+func appendKnownMessage(b []byte, m protoreflect.Message, budget int) []byte {
 	md := m.Descriptor()
 	fds := md.Fields()
 	switch md.FullName() {
@@ -98,29 +105,39 @@ func appendKnownMessage(b []byte, m protoreflect.Message) []byte {
 		if v := reflect.ValueOf(m); v.Type().ConvertibleTo(protocmpMessageType) {
 			// For protocmp.Message, directly obtain the sub-message value
 			// which is stored in structured form, rather than as raw bytes.
-			m2 := v.Convert(protocmpMessageType).Interface().(map[string]interface{})
+			m2 := v.Convert(protocmpMessageType).Interface().(map[string]any)
 			v, ok := m2[string(genid.Any_Value_field_name)].(proto.Message)
 			if !ok {
 				return nil
 			}
 			msgVal = v.ProtoReflect()
+			if budget > 0 {
+				budget--
+			}
 		} else {
+			if budget <= 0 {
+				return nil
+			}
 			val := m.Get(fds.ByNumber(genid.Any_Value_field_number)).Bytes()
 			mt, err := protoregistry.GlobalTypes.FindMessageByURL(url)
 			if err != nil {
 				return nil
 			}
 			msgVal = mt.New()
-			err = proto.UnmarshalOptions{AllowPartial: true}.Unmarshal(val, msgVal.Interface())
+			err = proto.UnmarshalOptions{
+				AllowPartial:   true,
+				RecursionLimit: budget,
+			}.Unmarshal(val, msgVal.Interface())
 			if err != nil {
 				return nil
 			}
+			budget--
 		}
 
 		b = append(b, '{')
 		b = append(b, "["+url+"]"...)
 		b = append(b, ':')
-		b = appendMessage(b, msgVal)
+		b = appendMessage(b, msgVal, budget)
 		b = append(b, '}')
 		return b
 
@@ -163,7 +180,7 @@ func appendKnownMessage(b []byte, m protoreflect.Message) []byte {
 		genid.StringValue_message_fullname,
 		genid.BytesValue_message_fullname:
 		fd := fds.ByNumber(genid.WrapperValue_Value_field_number)
-		return appendValue(b, m.Get(fd), fd)
+		return appendValue(b, m.Get(fd), fd, budget)
 	}
 
 	return nil
@@ -173,6 +190,9 @@ func appendUnknown(b []byte, raw protoreflect.RawFields) []byte {
 	rs := make(map[protoreflect.FieldNumber][]protoreflect.RawFields)
 	for len(raw) > 0 {
 		num, _, n := protowire.ConsumeField(raw)
+		if n < 0 {
+			return b
+		}
 		rs[num] = append(rs[num], raw[:n])
 		raw = raw[n:]
 	}
@@ -226,10 +246,10 @@ func appendUnknown(b []byte, raw protoreflect.RawFields) []byte {
 	return b
 }
 
-func appendList(b []byte, v protoreflect.List, fd protoreflect.FieldDescriptor) []byte {
+func appendList(b []byte, v protoreflect.List, fd protoreflect.FieldDescriptor, budget int) []byte {
 	b = append(b, '[')
 	for i := 0; i < v.Len(); i++ {
-		b = appendValue(b, v.Get(i), fd)
+		b = appendValue(b, v.Get(i), fd, budget)
 		b = append(b, delim()...)
 	}
 	b = bytes.TrimRight(b, delim())
@@ -237,12 +257,12 @@ func appendList(b []byte, v protoreflect.List, fd protoreflect.FieldDescriptor) 
 	return b
 }
 
-func appendMap(b []byte, v protoreflect.Map, fd protoreflect.FieldDescriptor) []byte {
+func appendMap(b []byte, v protoreflect.Map, fd protoreflect.FieldDescriptor, budget int) []byte {
 	b = append(b, '{')
 	order.RangeEntries(v, order.GenericKeyOrder, func(k protoreflect.MapKey, v protoreflect.Value) bool {
-		b = appendValue(b, k.Value(), fd.MapKey())
+		b = appendValue(b, k.Value(), fd.MapKey(), budget)
 		b = append(b, ':')
-		b = appendValue(b, v, fd.MapValue())
+		b = appendValue(b, v, fd.MapValue(), budget)
 		b = append(b, delim()...)
 		return true
 	})

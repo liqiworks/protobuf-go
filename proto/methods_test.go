@@ -3,6 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // The protoreflect tag disables fast-path methods, including legacy ones.
+//go:build !protoreflect
 // +build !protoreflect
 
 package proto_test
@@ -80,6 +81,14 @@ func TestLegacyUnmarshalMethod(t *testing.T) {
 	}
 	if !bytes.Equal(sm.bytes, want) {
 		t.Fatalf("proto.Unmarshal(selfMarshaler{}): Marshal method not called")
+	}
+}
+
+func TestLegacyUnmarshalMethodRecursionLimit(t *testing.T) {
+	sm := &selfMarshaler{}
+	m := impl.Export{}.MessageOf(sm).Interface()
+	if err := (proto.UnmarshalOptions{RecursionLimit: -1}).Unmarshal([]byte("unmarshal"), m); err == nil || sm.bytes != nil {
+		t.Fatalf("Unmarshal(RecursionLimit=-1) = %v (Unmarshal method called: %v), want error without calling Unmarshal method", err, sm.bytes != nil)
 	}
 }
 

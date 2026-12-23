@@ -10,7 +10,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/internal/errors"
-	pref "google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // The MessageSet wire format is equivalent to a message defined as follows,
@@ -33,6 +33,7 @@ const (
 // ExtensionName is the field name for extensions of MessageSet.
 //
 // A valid MessageSet extension must be of the form:
+//
 //	message MyMessage {
 //		extend proto2.bridge.MessageSet {
 //			optional MyMessage message_set_extension = 1234;
@@ -42,13 +43,13 @@ const (
 const ExtensionName = "message_set_extension"
 
 // IsMessageSet returns whether the message uses the MessageSet wire format.
-func IsMessageSet(md pref.MessageDescriptor) bool {
+func IsMessageSet(md protoreflect.MessageDescriptor) bool {
 	xmd, ok := md.(interface{ IsMessageSet() bool })
 	return ok && xmd.IsMessageSet()
 }
 
 // IsMessageSetExtension reports this field properly extends a MessageSet.
-func IsMessageSetExtension(fd pref.FieldDescriptor) bool {
+func IsMessageSetExtension(fd protoreflect.FieldDescriptor) bool {
 	switch {
 	case fd.Name() != ExtensionName:
 		return false
@@ -74,33 +75,49 @@ func SizeField(num protowire.Number) int {
 // If wantLen is true, the item values include the varint length prefix.
 // This is ugly, but simplifies the fast-path decoder in internal/impl.
 func Unmarshal(b []byte, wantLen bool, fn func(typeID protowire.Number, value []byte) error) error {
+	_, err := UnmarshalGroup(b, 0, wantLen, fn)
+	return err
+}
+
+// UnmarshalGroup parses a MessageSet, stopping at an EndGroup marker matching
+// groupTag when groupTag != 0. It returns the number of bytes consumed,
+// including the matching EndGroup marker.
+func UnmarshalGroup(b []byte, groupTag protowire.Number, wantLen bool, fn func(typeID protowire.Number, value []byte) error) (int, error) {
+	start := len(b)
 	for len(b) > 0 {
 		num, wtyp, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return protowire.ParseError(n)
+			return 0, protowire.ParseError(n)
 		}
 		b = b[n:]
 		if num != FieldItem || wtyp != protowire.StartGroupType {
+			if wtyp == protowire.EndGroupType && num == groupTag {
+				groupTag = 0
+				break
+			}
 			n := protowire.ConsumeFieldValue(num, wtyp, b)
 			if n < 0 {
-				return protowire.ParseError(n)
+				return 0, protowire.ParseError(n)
 			}
 			b = b[n:]
 			continue
 		}
 		typeID, value, n, err := ConsumeFieldValue(b, wantLen)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		b = b[n:]
 		if typeID == 0 {
 			continue
 		}
 		if err := fn(typeID, value); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	if groupTag != 0 {
+		return 0, errors.New("cannot parse invalid wire-format data")
+	}
+	return start - len(b), nil
 }
 
 // ConsumeFieldValue parses b as a MessageSet item field value until and including
@@ -134,7 +151,9 @@ func ConsumeFieldValue(b []byte, wantLen bool) (typeid protowire.Number, message
 			if v < 1 || v > math.MaxInt32 {
 				return 0, nil, 0, errors.New("invalid type_id in message set")
 			}
-			typeid = protowire.Number(v)
+			if typeid == 0 {
+				typeid = protowire.Number(v)
+			}
 		case num == FieldMessage && wtyp == protowire.BytesType:
 			m, n := protowire.ConsumeBytes(b)
 			if n < 0 {
@@ -145,24 +164,6 @@ func ConsumeFieldValue(b []byte, wantLen bool) (typeid protowire.Number, message
 					message = b[:n:n]
 				} else {
 					message = m[:len(m):len(m)]
-				}
-			} else {
-				// This case should never happen in practice, but handle it for
-				// correctness: The MessageSet item contains multiple message
-				// fields, which need to be merged.
-				//
-				// In the case where we're returning the length, this becomes
-				// quite inefficient since we need to strip the length off
-				// the existing data and reconstruct it with the combined length.
-				if wantLen {
-					_, nn := protowire.ConsumeVarint(message)
-					m0 := message[nn:]
-					message = nil
-					message = protowire.AppendVarint(message, uint64(len(m0)+len(m)))
-					message = append(message, m0...)
-					message = append(message, m...)
-				} else {
-					message = append(message, m...)
 				}
 			}
 			b = b[n:]

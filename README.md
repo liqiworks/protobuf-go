@@ -3,15 +3,23 @@
 [![Go Reference](https://pkg.go.dev/badge/google.golang.org/protobuf.svg)](https://pkg.go.dev/google.golang.org/protobuf)
 [![Build Status](https://travis-ci.org/protocolbuffers/protobuf-go.svg?branch=master)](https://travis-ci.org/protocolbuffers/protobuf-go)
 
+> [!IMPORTANT]
+> Development of this project has officially moved to GitHub from its previous
+> source of truth at
+> [go.googlesource.com/protobuf](https://go.googlesource.com/protobuf). We now
+> only accept changes as pull requests at
+> [github.com/protocolbuffers/protobuf-go](https://github.com/protocolbuffers/protobuf-go),
+> rather than through [Gerrit](https://go-review.googlesource.com).
+
 This project hosts the Go implementation for
-[protocol buffers](https://developers.google.com/protocol-buffers), which is a
+[protocol buffers](https://protobuf.dev), which is a
 language-neutral, platform-neutral, extensible mechanism for serializing
 structured data. The protocol buffer language is a language for specifying the
 schema for structured data. This schema is compiled into language specific
 bindings. This project provides both a tool to generate Go code for the
 protocol buffer language, and also the runtime implementation to handle
 serialization of messages in Go. See the
-[protocol buffer developer guide](https://developers.google.com/protocol-buffers/docs/overview)
+[protocol buffer developer guide](https://protobuf.dev/overview)
 for more information about protocol buffers themselves.
 
 This project is comprised of two components:
@@ -20,7 +28,7 @@ This project is comprised of two components:
     [`protoc-gen-go`](https://pkg.go.dev/google.golang.org/protobuf/cmd/protoc-gen-go)
     tool is a compiler plugin to `protoc`, the protocol buffer compiler. It
     augments the `protoc` compiler so that it knows how to
-    [generate Go specific code for a given `.proto` file](https://developers.google.com/protocol-buffers/docs/reference/go-generated).
+    [generate Go specific code for a given `.proto` file](https://protobuf.dev/reference/go/go-generated).
 
 *   Runtime library: The
     [`protobuf`](https://pkg.go.dev/mod/google.golang.org/protobuf) module
@@ -34,7 +42,7 @@ This project is comprised of two components:
     [text](https://pkg.go.dev/google.golang.org/protobuf/encoding/prototext)).
 
 See the
-[developer guide for protocol buffers in Go](https://developers.google.com/protocol-buffers/docs/gotutorial)
+[developer guide for protocol buffers in Go](https://protobuf.dev/getting-started/gotutorial)
 for a general guide for how to get started using protobufs in Go.
 
 This project is the second major revision of the Go protocol buffer API
@@ -126,14 +134,16 @@ Summary of the packages provided by this module:
 
 ## Reporting issues
 
-The issue tracker for this project is currently located at
-[golang/protobuf](https://github.com/golang/protobuf/issues).
+The issue tracker for this project is located at
+[protocolbuffers/protobuf-go/issues](https://github.com/protocolbuffers/protobuf-go/issues).
+Issues are no longer tracked in the legacy
+[golang/protobuf](https://github.com/golang/protobuf) (v1) repository.
 
-Please report any issues there with a sufficient description of the bug or
-feature request. Bug reports should ideally be accompanied by a minimal
-reproduction of the issue. Irreproducible bugs are difficult to diagnose and fix
-(and likely to be closed after some period of time). Bug reports must specify
-the version of the
+Please report any issues here using one of our issue templates with a sufficient
+description of the bug or feature request. Bug reports should ideally be
+accompanied by a minimal reproduction of the issue. Irreproducible bugs are
+difficult to diagnose and fix (and likely to be closed after some period of
+time). Bug reports must specify the version of the
 [Go protocol buffer module](https://github.com/protocolbuffers/protobuf-go/releases)
 and also the version of the
 [protocol buffer toolchain](https://github.com/protocolbuffers/protobuf/releases)

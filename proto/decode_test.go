@@ -6,18 +6,23 @@ package proto_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/internal/protobuild"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/testing/protopack"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/durationpb"
 
-	"google.golang.org/protobuf/internal/errors"
+	legacypb "google.golang.org/protobuf/internal/testprotos/legacy"
 	testpb "google.golang.org/protobuf/internal/testprotos/test"
 	test3pb "google.golang.org/protobuf/internal/testprotos/test3"
+	testeditionspb "google.golang.org/protobuf/internal/testprotos/testeditions"
 )
 
 func TestDecode(t *testing.T) {
@@ -134,6 +139,102 @@ func TestDecodeEmptyBytes(t *testing.T) {
 		t.Errorf("unmarshaling repeated bytes field containing zero-length value: Got nil bytes, want non-nil")
 	}
 }
+func TestDecodeOneofIncompatibleWireType(t *testing.T) {
+	// Tag 111 is OneofUint32 (VarintType).
+	// Pass it as BytesType (LengthDelimited).
+	wire := protopack.Message{
+		protopack.Tag{111, protopack.BytesType}, protopack.Bytes([]byte("bad")),
+	}.Marshal()
+
+	m := &testpb.TestAllTypes{}
+	if err := proto.Unmarshal(wire, m); err != nil {
+		t.Fatal(err)
+	}
+
+	// The oneof field should be unset (nil).
+	if m.OneofField != nil {
+		t.Errorf("OneofField is non-nil, want nil. Got type: %T", m.OneofField)
+	}
+
+	// The data should be in unknown fields.
+	if len(m.ProtoReflect().GetUnknown()) == 0 {
+		t.Error("Expected unknown fields, got none")
+	}
+}
+
+func TestDecodeMapKeyIncompatibleWireType(t *testing.T) {
+	// Each map entry has a valid key followed by a second key field with an
+	// incompatible wire type, which must be skipped without discarding the
+	// valid key. Dynamic messages exercise the reflection-based unmarshaler.
+	tests := []struct {
+		desc string
+		want protobuild.Message
+		wire []byte
+	}{
+		{
+			desc: "int32 key then bytes",
+			want: protobuild.Message{
+				"map_int32_int32": map[int32]int32{1056: 1156},
+			},
+			wire: protopack.Message{
+				protopack.Tag{Number: 56, Type: protopack.BytesType}, protopack.LengthPrefix(protopack.Message{
+					protopack.Tag{Number: 1, Type: protopack.VarintType}, protopack.Varint(1056),
+					protopack.Tag{Number: 1, Type: protopack.BytesType}, protopack.Bytes(nil),
+					protopack.Tag{Number: 2, Type: protopack.VarintType}, protopack.Varint(1156),
+				}),
+			}.Marshal(),
+		},
+		{
+			desc: "string key then varint",
+			want: protobuild.Message{
+				"map_string_string": map[string]string{"69.1.key": "69.1.val"},
+			},
+			wire: protopack.Message{
+				protopack.Tag{Number: 69, Type: protopack.BytesType}, protopack.LengthPrefix(protopack.Message{
+					protopack.Tag{Number: 1, Type: protopack.BytesType}, protopack.String("69.1.key"),
+					protopack.Tag{Number: 1, Type: protopack.VarintType}, protopack.Varint(0),
+					protopack.Tag{Number: 2, Type: protopack.BytesType}, protopack.String("69.1.val"),
+				}),
+			}.Marshal(),
+		},
+		{
+			desc: "string key then group",
+			want: protobuild.Message{
+				"map_string_nested_message": map[string]protobuild.Message{
+					"71.1.key": {"a": 1171},
+				},
+			},
+			wire: protopack.Message{
+				protopack.Tag{Number: 71, Type: protopack.BytesType}, protopack.LengthPrefix(protopack.Message{
+					protopack.Tag{Number: 1, Type: protopack.BytesType}, protopack.String("71.1.key"),
+					protopack.Tag{Number: 1, Type: protopack.StartGroupType},
+					protopack.Tag{Number: 1, Type: protopack.EndGroupType},
+					protopack.Tag{Number: 2, Type: protopack.BytesType}, protopack.LengthPrefix(protopack.Message{
+						protopack.Tag{Number: 1, Type: protopack.VarintType}, protopack.Varint(1171),
+					}),
+				}),
+			}.Marshal(),
+		},
+	}
+	for _, test := range tests {
+		for _, want := range makeMessages(test.want, &testpb.TestAllTypes{}, &test3pb.TestAllTypes{}, &testeditionspb.TestAllTypes{}) {
+			t.Run(fmt.Sprintf("%s (%T)", test.desc, want), func(t *testing.T) {
+				for _, got := range []proto.Message{
+					want.ProtoReflect().New().Interface(),
+					dynamicpb.NewMessage(want.ProtoReflect().Descriptor()),
+				} {
+					if err := proto.Unmarshal(test.wire, got); err != nil {
+						t.Errorf("Unmarshal into %T error: %v", got, err)
+						continue
+					}
+					if !proto.Equal(got, want) {
+						t.Errorf("Unmarshal into %T returned unexpected result; got:\n%v\nwant:\n%v", got, prototext.Format(got), prototext.Format(want))
+					}
+				}
+			})
+		}
+	}
+}
 
 func build(m proto.Message, opts ...buildOpt) proto.Message {
 	for _, opt := range opts {
@@ -150,8 +251,78 @@ func unknown(raw protoreflect.RawFields) buildOpt {
 	}
 }
 
-func extend(desc protoreflect.ExtensionType, value interface{}) buildOpt {
+func extend(desc protoreflect.ExtensionType, value any) buildOpt {
 	return func(m proto.Message) {
 		proto.SetExtension(m, desc, value)
 	}
+}
+
+func TestDecodeRecursionLimit(t *testing.T) {
+	wantErr := (proto.UnmarshalOptions{RecursionLimit: -1}).Unmarshal(nil, &testpb.TestAllTypes{})
+	if !errors.Is(wantErr, proto.Error) {
+		t.Fatalf("Unmarshal(RecursionLimit=-1) = %v, want proto.Error", wantErr)
+	}
+	leaf := protopack.Message{protopack.Tag{Number: 101, Type: protopack.VarintType}, protopack.Varint(1)}
+	// nest wraps m in length-delimited fields, outermost first.
+	nest := func(m protopack.Message, nums ...protopack.Number) protopack.Message {
+		for i := len(nums) - 1; i >= 0; i-- {
+			m = protopack.Message{protopack.Tag{Number: nums[i], Type: protopack.BytesType}, protopack.LengthPrefix(m)}
+		}
+		return m
+	}
+	group := func(num protopack.Number, m protopack.Message) protopack.Message {
+		return protopack.Message{protopack.Tag{Number: num, Type: protopack.StartGroupType}, m, protopack.Tag{Number: num, Type: protopack.EndGroupType}}
+	}
+	mapEntry := protopack.Message{protopack.Tag{Number: 1, Type: protopack.VarintType}, protopack.Varint(1), nest(leaf, 2, 4)}
+
+	// Each wire message nests exactly depth levels of messages.
+	tests := []struct {
+		name  string
+		m     proto.Message
+		depth int
+		wire  protopack.Message
+	}{
+		// Legacy messages are decoded through opts.Options().UnmarshalState.
+		{"legacy/message", &legacypb.Legacy{}, 4, nest(leaf, 1, 116, 4)},
+		{"legacy/group", &legacypb.Legacy{}, 4, nest(group(1, nest(leaf, 4)), 1)},
+		{"legacy/repeated_message", &legacypb.Legacy{}, 4, nest(leaf, 1, 516, 4)},
+		{"legacy/repeated_group", &legacypb.Legacy{}, 3, nest(group(520, nil), 1)},
+		{"legacy/map", &legacypb.Legacy{}, 5, nest(mapEntry, 1, 616)},
+		{"legacy/oneof", &legacypb.Legacy{}, 4, nest(leaf, 1, 716, 4)},
+		// Eagerly decoded extensions.
+		{"extension/message", &testpb.TestAllExtensions{}, 3, nest(leaf, 18, 2)},
+		{"extension/repeated_message", &testpb.TestAllExtensions{}, 3, nest(leaf, 48, 2)},
+		{"extension/group", &testpb.TestAllExtensions{}, 4, group(16, nest(leaf, 1000, 2))},
+		{"extension/repeated_group", &testpb.TestAllExtensions{}, 4, group(46, nest(leaf, 1001, 2))},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := tc.wire.Marshal()
+			opts := proto.UnmarshalOptions{AllowPartial: true, NoLazyDecoding: true, RecursionLimit: tc.depth}
+			if err := opts.Unmarshal(wire, tc.m); err != nil {
+				t.Errorf("Unmarshal(RecursionLimit=%d) = %v, want nil", tc.depth, err)
+			}
+			opts.RecursionLimit--
+			if err := opts.Unmarshal(wire, tc.m); !errors.Is(err, wantErr) {
+				t.Errorf("Unmarshal(RecursionLimit=%d) = %v, want %v", opts.RecursionLimit, err, wantErr)
+			}
+		})
+	}
+}
+
+// This example illustrates how to unmarshal (decode) wire format encoding into
+// a Protobuf message.
+func ExampleUnmarshal() {
+	// This is the wire format encoding produced by the Marshal example.
+	// Typically you would read from the network, from disk, etc.
+	b := []byte{0x10, 0x7d}
+
+	var dur durationpb.Duration
+	if err := proto.Unmarshal(b, &dur); err != nil {
+		panic(err)
+	}
+
+	fmt.Printf("Protobuf wire format decoded to duration %v\n", dur.AsDuration())
+
+	// Output: Protobuf wire format decoded to duration 125ns
 }

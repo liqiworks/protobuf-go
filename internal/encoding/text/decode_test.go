@@ -25,7 +25,7 @@ type R struct {
 	// E is expected error substring from calling Decoder.Read if set.
 	E string
 	// T contains NT (if K is Name) or ST (if K is Scalar) or nil (others)
-	T interface{}
+	T any
 	// P is expected Token.Pos if set > 0.
 	P int
 	// RS is expected result from Token.RawString() if not empty.
@@ -226,10 +226,7 @@ func (n Float64) checkOk(tok text.Token) string {
 	if !ok {
 		return fmt.Sprintf("Token.Float64() returned not OK for token: %v", tok.RawString())
 	}
-	if math.IsNaN(got) && math.IsNaN(n.val) {
-		return ""
-	}
-	if got != n.val {
+	if math.Float64bits(got) != math.Float64bits(n.val) {
 		return fmt.Sprintf("Token.Float64() got %v want %v for token: %v", got, n.val, tok.RawString())
 	}
 	return ""
@@ -251,10 +248,7 @@ func (n Float32) checkOk(tok text.Token) string {
 	if !ok {
 		return fmt.Sprintf("Token.Float32() returned not OK for token: %v", tok.RawString())
 	}
-	if math.IsNaN(float64(got)) && math.IsNaN(float64(n.val)) {
-		return ""
-	}
-	if got != n.val {
+	if math.Float32bits(got) != math.Float32bits(n.val) {
 		return fmt.Sprintf("Token.Float32() got %v want %v for token: %v", got, n.val, tok.RawString())
 	}
 	return ""
@@ -381,10 +375,46 @@ func TestDecoder(t *testing.T) {
 			want: []R{{E: "invalid field name: 123name"}},
 		},
 		{
+			in:   `/`,
+			want: []R{{E: `invalid field name: /`}},
+		},
+		{
+			in:   `世界`,
+			want: []R{{E: `invalid field name: 世`}},
+		},
+		{
+			in:   `1a/b`,
+			want: []R{{E: `invalid field name: 1a`}},
+		},
+		{
+			in:   `1c\d`,
+			want: []R{{E: `invalid field name: 1c`}},
+		},
+		{
+			in:   "\x84f",
+			want: []R{{E: "invalid field name: \x84"}},
+		},
+		{
+			in:   "\uFFFDxxx",
+			want: []R{{E: "invalid field name: \uFFFD"}},
+		},
+		{
+			in:   "-a234567890123456789012345678901234567890abc",
+			want: []R{{E: "invalid field name: -a2345678901234567890123456789012…"}},
+		},
+		{
 			in: "[type]",
 			want: []R{
 				{K: text.Name, T: NT{K: text.TypeName, S: "type"}, RS: "[type]"},
 			},
+		},
+		{
+			in:   "[",
+			want: []R{{E: text.ErrUnexpectedEOF.Error()}},
+		},
+		{
+			in:   "[]",
+			want: []R{{E: "invalid type URL/extension field name: []"}},
 		},
 		{
 			// V1 allows this syntax. C++ does not, however, C++ also fails if
@@ -393,6 +423,10 @@ func TestDecoder(t *testing.T) {
 			want: []R{
 				{K: text.Name, T: NT{K: text.TypeName, S: "/type"}},
 			},
+		},
+		{
+			in:   "[/domain.com/type]",
+			want: []R{{E: "invalid type URL/extension field name: [/domain.com/type]"}},
 		},
 		{
 			in:   "[.type]",
@@ -430,6 +464,25 @@ func TestDecoder(t *testing.T) {
 			},
 		},
 		{
+			// V3 allows more valid URL chars
+			in: "[url.special.chars/.~!$&()*+,;=/type]",
+			want: []R{
+				{
+					K: text.Name,
+					T: NT{K: text.TypeName, S: "url.special.chars/.~!$&()*+,;=/type"},
+				},
+			},
+		},
+		{
+			// V3 allows multiple slashes and empty path segments in URL prefix.
+			in: `message_field{[val/id//type]`,
+			want: []R{
+				{K: text.Name},
+				{K: text.MessageOpen},
+				{K: text.Name, T: NT{K: text.TypeName, S: "val/id//type"}},
+			},
+		},
+		{
 			// V2 no longer allows a quoted string for the Any type URL.
 			in:   `["domain.com/pkg.type"]`,
 			want: []R{{E: `invalid type URL/extension field name: ["`}},
@@ -444,14 +497,18 @@ func TestDecoder(t *testing.T) {
 			want: []R{{E: "invalid type URL/extension field name: [pkg.Foo.extension_field:"}},
 		},
 		{
-			// V2 no longer allows whitespace within identifier "word".
-			in:   "[proto.packa ge.field]",
-			want: []R{{E: "invalid type URL/extension field name: [proto.packa g"}},
+			// V3 allows whitespace anywhere between [ and ].
+			in: "[ do\tmain.\ncom/pro\rto.packa ge.field ]",
+			want: []R{
+				{K: text.Name, T: NT{K: text.TypeName, S: "domain.com/proto.package.field"}},
+			},
 		},
 		{
-			// V2 no longer allows comments within identifier "word".
-			in:   "[proto.packa # comment\n ge.field]",
-			want: []R{{E: "invalid type URL/extension field name: [proto.packa # comment\n g"}},
+			// V3 allows comments anywhere between [ and ].
+			in: "[# comment\n domain# comment\n .com/proto.packa # comment\n ge.field# comment\n]",
+			want: []R{
+				{K: text.Name, T: NT{K: text.TypeName, S: "domain.com/proto.package.field"}},
+			},
 		},
 		{
 			in:   "[proto.package.]",
@@ -470,12 +527,48 @@ func TestDecoder(t *testing.T) {
 			},
 		},
 		{
-			in: `message_field{[invalid//type]`,
-			want: []R{
-				{K: text.Name},
-				{K: text.MessageOpen},
-				{E: `invalid type URL/extension field name: [invalid//`},
-			},
+			// V3 allows URL percent-encoded chars
+			in: "[percent.encoded/%0a%1B%2c%3D%4e%F5%A6%b7%C8%f9/type]",
+			want: []R{{
+				K: text.Name,
+				T: NT{K: text.TypeName, S: "percent.encoded/%0a%1B%2c%3D%4e%F5%A6%b7%C8%f9/type"},
+			}},
+		},
+		{
+			in:   `[percent.encode.incomplete%/type]`,
+			want: []R{{E: `invalid type URL/extension field name: [percent.encode.incomplete%`}},
+		},
+		{
+			in:   `[percent.encode.nohex%Z/type]`,
+			want: []R{{E: `invalid type URL/extension field name: [percent.encode.nohex%Z`}},
+		},
+		{
+			in:   `[percent.encode.nohex%aZ/type]`,
+			want: []R{{E: `invalid type URL/extension field name: [percent.encode.nohex%aZ`}},
+		},
+		{
+			in:   `[percent.encode.eof%`,
+			want: []R{{E: `invalid type URL/extension field name: [percent.encode.eof%`}},
+		},
+		{
+			in:   `[percent.encode.eof%a`,
+			want: []R{{E: `invalid type URL/extension field name: [percent.encode.eof%a`}},
+		},
+		{
+			in:   `[invalid.type.char/type!]`,
+			want: []R{{E: `invalid type URL/extension field name: [invalid.type.char/type!`}},
+		},
+		{
+			in:   `[invalid.type.char/type=]`,
+			want: []R{{E: `invalid type URL/extension field name: [invalid.type.char/type=`}},
+		},
+		{
+			in:   `[invalid.type.char/type+]`,
+			want: []R{{E: `invalid type URL/extension field name: [invalid.type.char/type+`}},
+		},
+		{
+			in:   `[invalid.type.char/type%2b]`,
+			want: []R{{E: `invalid type URL/extension field name: [invalid.type.char/type%`}},
 		},
 		{
 			in: `message_field{[proto.package.]`,
@@ -531,6 +624,22 @@ func TestDecoder(t *testing.T) {
 		},
 		{
 			in:   "-123",
+			want: []R{{E: "invalid field number: -123"}},
+		},
+		{
+			in:   "- \t 123.321e6",
+			want: []R{{E: "invalid field number: -123.321e6"}},
+		},
+		{
+			in:   "-",
+			want: []R{{E: "invalid field name: -"}},
+		},
+		{
+			in:   "- ",
+			want: []R{{E: "invalid field name: -"}},
+		},
+		{
+			in:   "- # negative\n 123",
 			want: []R{{E: "invalid field number: -123"}},
 		},
 		{
@@ -1095,7 +1204,7 @@ func TestDecoder(t *testing.T) {
 				{K: text.Scalar, T: ST{ok: Float64{0.0}}},
 				{K: text.Scalar, T: ST{ok: Float64{1.0}}},
 				{K: text.Scalar, T: ST{ok: Float64{10.0}}},
-				{K: text.Scalar, T: ST{ok: Float64{-0.0}}},
+				{K: text.Scalar, T: ST{ok: Float64{math.Copysign(0, -1)}}},
 				{K: text.Scalar, T: ST{ok: Float64{-1.0}}},
 				{K: text.Scalar, T: ST{ok: Float64{-10.0}}},
 				{K: text.Scalar, T: ST{ok: Float64{1.0}}},
@@ -1115,7 +1224,7 @@ func TestDecoder(t *testing.T) {
 				{K: text.Scalar, T: ST{ok: Float32{0.0}}},
 				{K: text.Scalar, T: ST{ok: Float32{1.0}}},
 				{K: text.Scalar, T: ST{ok: Float32{10.0}}},
-				{K: text.Scalar, T: ST{ok: Float32{-0.0}}},
+				{K: text.Scalar, T: ST{ok: Float32{float32(math.Copysign(0, -1))}}},
 				{K: text.Scalar, T: ST{ok: Float32{-1.0}}},
 				{K: text.Scalar, T: ST{ok: Float32{-10.0}}},
 				{K: text.Scalar, T: ST{ok: Float32{1.0}}},
@@ -1668,9 +1777,9 @@ func checkToken(t *testing.T, tok text.Token, idx int, r R, in string) {
 	}
 }
 
-func errorf(t *testing.T, in string, fmtStr string, args ...interface{}) {
+func errorf(t *testing.T, in string, fmtStr string, args ...any) {
 	t.Helper()
-	vargs := []interface{}{in}
+	vargs := []any{in}
 	for _, arg := range args {
 		vargs = append(vargs, arg)
 	}

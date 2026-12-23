@@ -10,71 +10,71 @@ import (
 	"testing"
 
 	"google.golang.org/protobuf/internal/encoding/defval"
-	fdesc "google.golang.org/protobuf/internal/filedesc"
-	pref "google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/internal/filedesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func Test(t *testing.T) {
-	evs := fdesc.EnumValues{List: []fdesc.EnumValue{{}}}
-	evs.List[0].L0.ParentFile = fdesc.SurrogateProto2
+	evs := filedesc.EnumValues{List: []filedesc.EnumValue{{}}}
+	evs.List[0].L0.ParentFile = filedesc.SurrogateProto2
 	evs.List[0].L0.FullName = "ALPHA"
 	evs.List[0].L1.Number = 1
 
-	V := pref.ValueOf
+	V := protoreflect.ValueOf
 	tests := []struct {
-		val   pref.Value
-		enum  pref.EnumValueDescriptor
-		enums pref.EnumValueDescriptors
-		kind  pref.Kind
+		val   protoreflect.Value
+		enum  protoreflect.EnumValueDescriptor
+		enums protoreflect.EnumValueDescriptors
+		kind  protoreflect.Kind
 		strPB string
 		strGo string
 	}{{
 		val:   V(bool(true)),
 		enum:  nil,
 		enums: nil,
-		kind:  pref.BoolKind,
+		kind:  protoreflect.BoolKind,
 		strPB: "true",
 		strGo: "1",
 	}, {
 		val:   V(int32(-0x1234)),
 		enum:  nil,
 		enums: nil,
-		kind:  pref.Int32Kind,
+		kind:  protoreflect.Int32Kind,
 		strPB: "-4660",
 		strGo: "-4660",
 	}, {
 		val:   V(float32(math.Pi)),
 		enum:  nil,
 		enums: nil,
-		kind:  pref.FloatKind,
+		kind:  protoreflect.FloatKind,
 		strPB: "3.1415927",
 		strGo: "3.1415927",
 	}, {
 		val:   V(float64(math.Pi)),
 		enum:  nil,
 		enums: nil,
-		kind:  pref.DoubleKind,
+		kind:  protoreflect.DoubleKind,
 		strPB: "3.141592653589793",
 		strGo: "3.141592653589793",
 	}, {
 		val:   V(string("hello, \xde\xad\xbe\xef\n")),
 		enum:  nil,
 		enums: nil,
-		kind:  pref.StringKind,
+		kind:  protoreflect.StringKind,
 		strPB: "hello, \xde\xad\xbe\xef\n",
 		strGo: "hello, \xde\xad\xbe\xef\n",
 	}, {
 		val:   V([]byte("hello, \xde\xad\xbe\xef\n")),
 		enum:  nil,
 		enums: nil,
-		kind:  pref.BytesKind,
+		kind:  protoreflect.BytesKind,
 		strPB: "hello, \\336\\255\\276\\357\\n",
 		strGo: "hello, \\336\\255\\276\\357\\n",
 	}, {
-		val:   V(pref.EnumNumber(1)),
+		val:   V(protoreflect.EnumNumber(1)),
 		enum:  &evs.List[0],
 		enums: &evs,
-		kind:  pref.EnumKind,
+		kind:  protoreflect.EnumKind,
 		strPB: "ALPHA",
 		strGo: "1",
 	}}
@@ -99,6 +99,60 @@ func Test(t *testing.T) {
 			gotVal, gotEnum, _ = defval.Unmarshal(tt.strGo, tt.kind, tt.enums, defval.GoTag)
 			if !reflect.DeepEqual(gotVal.Interface(), tt.val.Interface()) || gotEnum != tt.enum {
 				t.Errorf("Unmarshal(%v, %v, GoTag) = (%q, %v), want (%q, %v)", tt.strGo, tt.kind, gotVal, gotEnum, tt.val, tt.enum)
+			}
+		})
+	}
+}
+
+func TestUnmarshalNonDecimal(t *testing.T) {
+	V := protoreflect.ValueOf
+	tests := []struct {
+		str  string
+		kind protoreflect.Kind
+		want protoreflect.Value
+	}{
+		{str: "0x10", kind: protoreflect.Int32Kind, want: V(int32(16))},
+		{str: "-0x10", kind: protoreflect.Int32Kind, want: V(int32(-16))},
+		{str: "0x10", kind: protoreflect.Int64Kind, want: V(int64(16))},
+		{str: "-0x10", kind: protoreflect.Int64Kind, want: V(int64(-16))},
+		{str: "0x10", kind: protoreflect.Uint32Kind, want: V(uint32(16))},
+		{str: "0x10", kind: protoreflect.Uint64Kind, want: V(uint64(16))},
+		{str: "020", kind: protoreflect.Int32Kind, want: V(int32(16))},
+		{str: "-020", kind: protoreflect.Int32Kind, want: V(int32(-16))},
+		{str: "020", kind: protoreflect.Int64Kind, want: V(int64(16))},
+		{str: "-020", kind: protoreflect.Int64Kind, want: V(int64(-16))},
+		{str: "020", kind: protoreflect.Uint32Kind, want: V(uint32(16))},
+		{str: "020", kind: protoreflect.Uint64Kind, want: V(uint64(16))},
+		{str: "0x100000000", kind: protoreflect.Int64Kind, want: V(int64(4294967296))},
+		{str: "-0x100000000", kind: protoreflect.Int64Kind, want: V(int64(-4294967296))},
+		{str: "0x100000000", kind: protoreflect.Uint64Kind, want: V(uint64(4294967296))},
+		{str: "040000000000", kind: protoreflect.Int64Kind, want: V(int64(4294967296))},
+		{str: "-040000000000", kind: protoreflect.Int64Kind, want: V(int64(-4294967296))},
+		{str: "040000000000", kind: protoreflect.Uint64Kind, want: V(uint64(4294967296))},
+		// MaxInt32
+		{str: "0x7fffffff", kind: protoreflect.Int32Kind, want: V(int32(2147483647))},
+		{str: "017777777777", kind: protoreflect.Int32Kind, want: V(int32(2147483647))},
+		// MaxInt64
+		{str: "0x7fffffffffffffff", kind: protoreflect.Int64Kind, want: V(int64(9223372036854775807))},
+		{str: "0777777777777777777777", kind: protoreflect.Int64Kind, want: V(int64(9223372036854775807))},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.str+"_"+tt.kind.String(), func(t *testing.T) {
+			gotVal, _, err := defval.Unmarshal(tt.str, tt.kind, nil, defval.Descriptor)
+			if err != nil {
+				t.Fatalf("Unmarshal(%q, %v, Descriptor) failed: %v", tt.str, tt.kind, err)
+			}
+			if !reflect.DeepEqual(gotVal.Interface(), tt.want.Interface()) {
+				t.Errorf("Unmarshal(%q, %v, Descriptor) = %v, want %v", tt.str, tt.kind, gotVal, tt.want)
+			}
+
+			gotVal, _, err = defval.Unmarshal(tt.str, tt.kind, nil, defval.GoTag)
+			if err != nil {
+				t.Fatalf("Unmarshal(%q, %v, GoTag) failed: %v", tt.str, tt.kind, err)
+			}
+			if !reflect.DeepEqual(gotVal.Interface(), tt.want.Interface()) {
+				t.Errorf("Unmarshal(%q, %v, GoTag) = %v, want %v", tt.str, tt.kind, gotVal, tt.want)
 			}
 		})
 	}

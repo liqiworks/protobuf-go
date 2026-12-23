@@ -5,6 +5,7 @@
 package protocmp
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -12,9 +13,12 @@ import (
 	"google.golang.org/protobuf/internal/detrand"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/testing/protopack"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	testpb "google.golang.org/protobuf/internal/testprotos/test"
+	textpb "google.golang.org/protobuf/internal/testprotos/textpb2"
 )
 
 func init() {
@@ -251,10 +255,20 @@ func TestTransform(t *testing.T) {
 				protopack.Tag{Number: 50004, Type: protopack.EndGroupType},
 			}.Marshal()),
 		},
+	}, {
+		in: func() proto.Message {
+			m := &testpb.TestAllTypes{}
+			m.ProtoReflect().SetUnknown([]byte{0x08, 0x01, 0xff})
+			return m
+		}(),
+		want: Message{
+			messageTypeKey: messageMetaOf(&testpb.TestAllTypes{}),
+			"0":            protoreflect.RawFields{0x08, 0x01, 0xff},
+		},
 	}}
 	for _, tt := range tests {
 		t.Run("", func(t *testing.T) {
-			got := transformMessage(tt.in.ProtoReflect())
+			got := newTransformer().transformMessage(tt.in.ProtoReflect())
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Errorf("Transform() mismatch (-want +got):\n%v", diff)
 			}
@@ -262,6 +276,176 @@ func TestTransform(t *testing.T) {
 				t.Errorf("got.Unwrap() = %p, want %p", got.Unwrap(), tt.in)
 			}
 		})
+	}
+
+	t.Run("messageTypeResolver", func(t *testing.T) {
+		r := unaryMessageTypeResolver{
+			Type: (&testpb.TestAllTypes{}).ProtoReflect().Type(),
+		}
+		m := &testpb.TestAllTypes{OptionalBool: proto.Bool(true)}
+		in, err := anypb.New(m)
+		if err != nil {
+			t.Fatalf("anypb.New() failed: %v", err)
+		}
+		in.TypeUrl = "type.googleapis.com/MagicTestMessage"
+
+		got := newTransformer(MessageTypeResolver(r)).transformMessage(in.ProtoReflect())
+		want := Message{
+			messageTypeKey: messageMetaOf(&anypb.Any{}),
+			"type_url":     "type.googleapis.com/MagicTestMessage",
+			"value": Message{
+				messageTypeKey:  messageMetaOf(m),
+				"optional_bool": true,
+			},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("Transform() mismatch (-want +got):\n%v", diff)
+		}
+		if got.Unwrap() != in {
+			t.Errorf("got.Unwrap() = %p, want %p", got.Unwrap(), in)
+		}
+	})
+}
+
+func nestedAny(t *testing.T, depth int) *anypb.Any {
+	t.Helper()
+	var cur proto.Message = &testpb.TestAllTypes{OptionalInt32: proto.Int32(42)}
+	for i := 0; i < depth; i++ {
+		a, err := anypb.New(cur)
+		if err != nil {
+			t.Fatalf("anypb.New() at depth %d failed: %v", i, err)
+		}
+		cur = a
+	}
+	return cur.(*anypb.Any)
+}
+
+func TestTransformAnyRecursionLimit(t *testing.T) {
+	depth := defaultRecursionLimit + 5
+	in := nestedAny(t, depth)
+
+	m := newTransformer().transformMessage(in.ProtoReflect())
+	for i := 0; i < defaultRecursionLimit; i++ {
+		next, ok := m["value"].(Message)
+		if !ok {
+			t.Fatalf("transformMessage(depth=%d) value at depth %d has type %T, want Message", depth, i, m["value"])
+		}
+		m = next
+	}
+	if _, ok := m["value"].([]byte); !ok {
+		t.Errorf("transformMessage(depth=%d) value at depth %d has type %T, want []byte", depth, defaultRecursionLimit, m["value"])
+	}
+}
+
+func TestTransformAnyRecursionLimitCmpEqual(t *testing.T) {
+	depth := defaultRecursionLimit + 5
+	in := nestedAny(t, depth)
+	if !cmp.Equal(in, in, Transform()) {
+		t.Errorf("cmp.Equal(depth=%d, depth=%d, Transform()) = false, want true", depth, depth)
+	}
+}
+
+func TestTransformAnyRecursionLimitString(t *testing.T) {
+	depth := defaultRecursionLimit + 5
+	in := nestedAny(t, depth)
+	got := newTransformer().transformMessage(in.ProtoReflect())
+	if s := got.String(); s == "" {
+		t.Errorf("Message.String() on depth=%d nested Any = %q, want non-empty", depth, s)
+	}
+}
+
+func TestTransformAnyAlternatingRecursionLimit(t *testing.T) {
+	pairs := defaultRecursionLimit/2 + 5
+	var cur proto.Message = &testpb.TestAllTypes{OptionalInt32: proto.Int32(42)}
+	for i := 0; i < pairs; i++ {
+		a, err := anypb.New(cur)
+		if err != nil {
+			t.Fatalf("anypb.New() at pair %d failed: %v", i, err)
+		}
+		cur = &textpb.KnownTypes{OptAny: a}
+	}
+	root, err := anypb.New(cur)
+	if err != nil {
+		t.Fatalf("anypb.New(root) failed: %v", err)
+	}
+
+	m := newTransformer().transformMessage(root.ProtoReflect())
+	for i := 0; i < defaultRecursionLimit/2; i++ {
+		kt, ok := m["value"].(Message)
+		if !ok {
+			t.Fatalf("transformMessage(pairs=%d) value at pair %d has type %T, want Message", pairs, i, m["value"])
+		}
+		next, ok := kt["opt_any"].(Message)
+		if !ok {
+			t.Fatalf("transformMessage(pairs=%d) opt_any at pair %d has type %T, want Message", pairs, i, kt["opt_any"])
+		}
+		m = next
+	}
+	if _, ok := m["value"].([]byte); !ok {
+		t.Errorf("transformMessage(pairs=%d) value after %d pairs has type %T, want []byte", pairs, defaultRecursionLimit/2, m["value"])
+	}
+}
+
+func TestTransformAnyWireDepthLimit(t *testing.T) {
+	pairs := defaultRecursionLimit/2 + 5
+	deep := &testpb.TestAllTypes{OptionalInt32: proto.Int32(1)}
+	for i := 0; i < pairs; i++ {
+		deep = &testpb.TestAllTypes{
+			OptionalNestedMessage: &testpb.TestAllTypes_NestedMessage{Corecursive: deep},
+		}
+	}
+	a, err := anypb.New(deep)
+	if err != nil {
+		t.Fatalf("anypb.New(deep) failed: %v", err)
+	}
+
+	got := newTransformer().transformMessage(a.ProtoReflect())
+	if _, ok := got["value"].([]byte); !ok {
+		t.Errorf("transformMessage(wireDepth=%d) value has type %T, want []byte", 2*pairs+1, got["value"])
+	}
+}
+
+func TestTransformAnyRecursionLimitCountsOuterMessages(t *testing.T) {
+	// Outer OptAny field consumes 1 level of the shared recursion budget.
+	atLimit := &textpb.KnownTypes{OptAny: nestedAny(t, defaultRecursionLimit-1)}
+	m := newTransformer().transformMessage(atLimit.ProtoReflect())["opt_any"].(Message)
+	for i := 0; i < defaultRecursionLimit-1; i++ {
+		next, ok := m["value"].(Message)
+		if !ok {
+			t.Fatalf("at limit: value at depth %d has type %T, want Message", i, m["value"])
+		}
+		m = next
+	}
+	if got := m["optional_int32"]; got != int32(42) {
+		t.Errorf("at limit: leaf optional_int32 = %v, want 42", got)
+	}
+
+	overLimit := &textpb.KnownTypes{OptAny: nestedAny(t, defaultRecursionLimit)}
+	m = newTransformer().transformMessage(overLimit.ProtoReflect())["opt_any"].(Message)
+	for i := 0; i < defaultRecursionLimit-1; i++ {
+		next, ok := m["value"].(Message)
+		if !ok {
+			t.Fatalf("over limit: value at depth %d has type %T, want Message", i, m["value"])
+		}
+		m = next
+	}
+	if _, ok := m["value"].([]byte); !ok {
+		t.Errorf("over limit: value at depth %d has type %T, want []byte", defaultRecursionLimit-1, m["value"])
+	}
+
+	// Deep non-Any in-memory messages remain unaffected once budget reaches 0.
+	deep := &testpb.TestAllTypes{OptionalInt32: proto.Int32(42)}
+	for i := 0; i < defaultRecursionLimit/2+5; i++ {
+		deep = &testpb.TestAllTypes{
+			OptionalNestedMessage: &testpb.TestAllTypes_NestedMessage{Corecursive: deep},
+		}
+	}
+	cur := newTransformer().transformMessage(deep.ProtoReflect())
+	for i := 0; i < defaultRecursionLimit/2+5; i++ {
+		cur = cur["optional_nested_message"].(Message)["corecursive"].(Message)
+	}
+	if got := cur["optional_int32"]; got != int32(42) {
+		t.Errorf("deep non-Any: leaf optional_int32 = %v, want 42", got)
 	}
 }
 
@@ -271,4 +455,26 @@ func enumOf(e protoreflect.Enum) Enum {
 
 func messageMetaOf(m protoreflect.ProtoMessage) messageMeta {
 	return messageMeta{m: m, md: m.ProtoReflect().Descriptor()}
+}
+
+// A unaryMessageTypeResolver can only resolve one type, and it's
+// called "MagicTestMessage".
+type unaryMessageTypeResolver struct {
+	Type protoreflect.MessageType
+}
+
+func (r unaryMessageTypeResolver) FindMessageByName(message protoreflect.FullName) (protoreflect.MessageType, error) {
+	if message != "MagicTestMessage" {
+		return nil, protoregistry.NotFound
+	}
+	return r.Type, nil
+}
+
+func (r unaryMessageTypeResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
+	const prefix = "type.googleapis.com/"
+
+	if !strings.HasPrefix(url, prefix) {
+		return nil, protoregistry.NotFound
+	}
+	return r.FindMessageByName(protoreflect.FullName(strings.TrimPrefix(url, prefix)))
 }
